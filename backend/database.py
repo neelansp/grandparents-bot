@@ -11,6 +11,7 @@
 #
 # Call create_tables() once on startup to make the tables if they don't exist.
 
+import os
 from datetime import datetime
 
 from sqlalchemy import Boolean, Column, DateTime, String, create_engine
@@ -18,7 +19,10 @@ from sqlalchemy.orm import declarative_base, sessionmaker
 
 
 DATABASE_FILE = "grandparents_bot.db"
-DATABASE_URL = f"sqlite:///./{DATABASE_FILE}"
+# Respect DATABASE_URL when set (docker-compose points this at the
+# persisted /app/data volume) so the db survives container restarts.
+# Falls back to a local file for bare `python main.py` runs.
+DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///./{DATABASE_FILE}")
 
 
 engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
