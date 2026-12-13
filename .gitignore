@@ -14,3 +14,6 @@ frontend/.next/
 frontend/.env.local
 
 .claude
+
+# Logs copied from the NAS for debugging
+nas-logs/

@@ -86,6 +86,16 @@ class VenueTimeFormatter(logging.Formatter):
         return moment.strftime(datefmt or "%Y-%m-%d %H:%M:%S")
 
 
+# The console (what `docker compose logs` shows) also defaults to the host
+# clock, which is UTC inside Docker. Switch it to venue time too, with
+# milliseconds, so it lines up with the bookings file.
+for _console_handler in logging.getLogger().handlers:
+    _console_handler.setFormatter(VenueTimeFormatter(
+        "%(asctime)s.%(msecs)03d %(levelname)s %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    ))
+
+
 # Dedicated logger named "bookings". Anywhere in the code that wants to
 # record a booking outcome calls logging.getLogger("bookings").info(...).
 # Only this logger writes to the file. Millisecond timestamps so we can
@@ -194,9 +204,15 @@ def root():
 if __name__ == "__main__":
     import uvicorn
 
+    # Reload mode watches the source files and restarts the app when one
+    # changes. Handy while developing, but in Docker it only adds a second
+    # watcher process, so it is off unless UVICORN_RELOAD=true is set.
+    reload_setting = os.getenv("UVICORN_RELOAD", "false").strip().lower()
+    reload_enabled = reload_setting in ("1", "true", "yes")
+
     uvicorn.run(
         "main:app",
         host=os.getenv("UVICORN_HOST", "0.0.0.0"),
         port=int(os.getenv("UVICORN_PORT", "8000")),
-        reload=True,
+        reload=reload_enabled,
     )

@@ -12,6 +12,7 @@ services:
       UVICORN_HOST: 0.0.0.0
       UVICORN_PORT: 8000
       UVICORN_RELOAD: "false"
+      TZ: America/New_York
     expose:
       - "8000"
     restart: unless-stopped

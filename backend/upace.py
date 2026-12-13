@@ -31,7 +31,10 @@
 import logging
 import os
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+from email.utils import parsedate_to_datetime
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -108,19 +111,134 @@ def get_shared_client():
         return _shared_client
 
 
-def warm_connection_pool():
-    """Open a TLS connection to Upace ahead of time so it is ready and idle.
-
-    The response itself is irrelevant: a 404 warms the connection just as
-    well as a 200. Failures are ignored, because this is an optimisation and
-    a cold pool only costs latency, never correctness.
-    """
+def _open_one_connection():
+    """Make one throwaway request so a TLS connection is left open in the pool."""
     try:
         get_shared_client().get(BASE_URL, timeout=5.0)
         return True
     except Exception as exc:
         logger.debug("Connection pre-warm failed (harmless): %s", exc)
         return False
+
+
+def warm_connection_pool(count=1):
+    """Open `count` TLS connections to Upace ahead of time, ready and idle.
+
+    One reservation uses one connection, so when several classes fire at
+    once, each needs its own warm connection. Opening them one after another
+    would just reuse the same connection, so the requests are sent at the
+    same time from separate threads, which forces the pool to open `count`
+    separate connections.
+
+    The response itself is irrelevant: a 404 warms the connection just as
+    well as a 200. Failures are ignored, because this is an optimisation and
+    a cold connection only costs latency, never correctness.
+
+    Returns how many connections were opened successfully.
+    """
+    if count < 1:
+        count = 1
+    if count > _POOL_LIMITS.max_connections:
+        count = _POOL_LIMITS.max_connections
+
+    if count == 1:
+        if _open_one_connection():
+            return 1
+        return 0
+
+    with ThreadPoolExecutor(max_workers=count, thread_name_prefix="warm") as pool:
+        outcomes = list(pool.map(lambda _index: _open_one_connection(), range(count)))
+
+    opened = 0
+    for outcome in outcomes:
+        if outcome:
+            opened += 1
+    return opened
+
+
+# ===== Clock check =====
+#
+# Upace decides whether a window is open using ITS clock. We decide when to
+# fire using the NAS clock. If the NAS is half a second slow, every booking
+# is half a second late, no matter how fast the code is.
+#
+# Every Upace response carries a Date header with the server's time, but
+# only to the whole second. One sample is therefore +/- 1 second, which is
+# useless. Many samples spread across a second narrow it down: each sample
+# says "the server's clock read D (somewhere in [D, D+1)) at some moment
+# between when we sent the request and when the answer came back". Every
+# sample gives a range for the offset, and the true offset must be inside
+# all of the ranges at once, so we keep the overlap.
+#
+# The spacing is deliberately not a round fraction of a second, so the
+# samples land at different points within the second and catch the moment
+# the server's second ticks over. That tick is what pins the offset down.
+
+CLOCK_SAMPLES = int(os.getenv("CLOCK_SAMPLES", "17"))
+CLOCK_SAMPLE_SPACING_SECONDS = float(os.getenv("CLOCK_SAMPLE_SPACING_SECONDS", "0.061"))
+
+
+def measure_clock_skew(samples=None, spacing=None):
+    """Estimate how far Upace's clock is ahead of ours, in seconds.
+
+    Returns (skew, uncertainty) where skew = Upace time minus local time
+    (positive means the NAS clock is behind Upace) and uncertainty is the
+    full width of the range it could be in. Returns None if no usable
+    Date headers came back.
+    """
+    if samples is None:
+        samples = CLOCK_SAMPLES
+    if spacing is None:
+        spacing = CLOCK_SAMPLE_SPACING_SECONDS
+
+    client = get_shared_client()
+    lowest_possible = None
+    highest_possible = None
+
+    for index in range(samples):
+        if index > 0:
+            time.sleep(spacing)
+
+        sent_at = time.time()
+        try:
+            response = client.get(BASE_URL, timeout=5.0)
+        except Exception as exc:
+            logger.debug("Clock sample failed: %s", exc)
+            continue
+        received_at = time.time()
+
+        date_header = response.headers.get("date")
+        if not date_header:
+            continue
+        try:
+            server_second = parsedate_to_datetime(date_header).timestamp()
+        except (TypeError, ValueError):
+            continue
+
+        # The server's real time S is in [server_second, server_second + 1),
+        # and it happened locally at some L in [sent_at, received_at].
+        # The offset S - L is therefore inside this range:
+        sample_low = server_second - received_at
+        sample_high = server_second + 1.0 - sent_at
+
+        if lowest_possible is None or sample_low > lowest_possible:
+            lowest_possible = sample_low
+        if highest_possible is None or sample_high < highest_possible:
+            highest_possible = sample_high
+
+    if lowest_possible is None or highest_possible is None:
+        return None
+
+    # Ranges that do not overlap mean the samples disagree (for example the
+    # server clock jumped). Fall back to the middle of the two edges and
+    # report a large uncertainty so the caller does not trust it.
+    if lowest_possible > highest_possible:
+        middle = (lowest_possible + highest_possible) / 2.0
+        return middle, abs(lowest_possible - highest_possible) + 1.0
+
+    skew = (lowest_possible + highest_possible) / 2.0
+    uncertainty = highest_possible - lowest_possible
+    return skew, uncertainty
 
 
 def _to_int_if_numeric(value):

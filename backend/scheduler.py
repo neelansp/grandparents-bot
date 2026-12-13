@@ -5,12 +5,17 @@
 #
 # There are three moving parts:
 #
-#   1. Planner (every 30s)  — looks ahead for reservation windows about to
-#      open and places a one-shot job at that exact instant, plus a pre-warm
-#      job 60 seconds earlier.
-#   2. Window job (exact)   — fires at the instant the window opens and
-#      reserves every due class, for every account, in parallel.
-#   3. Backstop poll (5s)   — catches anything the planner missed (the app
+#   1. Planner (every 30s): looks ahead for reservation windows about to
+#      open and places, for each one:
+#        * a login + clock check 60 seconds before,
+#        * a connection re-warm 5 seconds before (one connection per class),
+#        * the window job 2 seconds before.
+#   2. Window job: claims and prepares every due class 2 seconds
+#      early, waits until the exact instant the window opens on UPACE'S
+#      clock, then sends every reservation, for every account, in parallel.
+#      If Upace still says "too early", each request is retried every
+#      100ms for up to 3 seconds.
+#   3. Backstop poll (5s): catches anything the planner missed (the app
 #      was down when the window opened, a class was selected seconds before
 #      its window, a one-shot job failed to register).
 #
@@ -21,18 +26,26 @@
 
 import logging
 import os
+import threading
+import time
 from datetime import datetime, timedelta
 
 from apscheduler.executors.pool import ThreadPoolExecutor
 from apscheduler.schedulers.background import BackgroundScheduler
 
 from booking import (
+    EARLY_RETRY_SECONDS,
     VENUE_TIMEZONE,
     book_due_selections,
+    count_due_selections,
     find_upcoming_windows,
+    fire_attempts,
+    get_fire_skew,
+    prepare_due_attempts,
     prewarm_accounts,
     release_stale_claims,
 )
+from upace import warm_connection_pool
 from database import SessionLocal
 from maintenance import RETENTION_DAYS, run_maintenance
 
@@ -56,6 +69,20 @@ PLANNER_LOOKAHEAD_MINUTES = int(os.getenv("PLANNER_LOOKAHEAD_MINUTES", "15"))
 # How long before a window to log in and open a TLS connection. This is the
 # work that used to happen *inside* the race.
 PREWARM_SECONDS = int(os.getenv("PREWARM_SECONDS", "60"))
+
+# How long before the window to open one fresh connection per class. Servers
+# often close connections that sit idle for about a minute, so the ones
+# opened by the 60-second pre-warm may be gone by the time we need them.
+REWARM_SECONDS = float(os.getenv("REWARM_SECONDS", "5"))
+
+# How long before the window to do the database work (find, claim, snapshot)
+# so none of it happens after the window opens.
+PREPARE_SECONDS = float(os.getenv("PREPARE_SECONDS", "2"))
+
+# Optional: send this many milliseconds before the corrected opening time,
+# to cover the time the request spends travelling to Upace. Safe because an
+# early answer is retried, but off by default.
+FIRE_LEAD_MS = float(os.getenv("FIRE_LEAD_MS", "0"))
 
 # Periodic re-login so keys never go stale between windows.
 KEEPALIVE_MINUTES = int(os.getenv("KEEPALIVE_MINUTES", "30"))
@@ -91,16 +118,78 @@ def _run_with_session(work, label):
 # --- The three booking jobs ----------------------------------------------
 
 
-def book_reservation_window(moment=None):
-    """Fire at the exact instant a reservation window opens."""
-    started = datetime.now(tz=VENUE_TIMEZONE)
-    if moment is not None:
-        lag = (started - moment).total_seconds()
-        logger.info("Window %s opened — starting %.3fs after", moment.strftime("%H:%M:%S"), lag)
+def window_fire_time(moment):
+    """The local (NAS clock) time to send requests for a window.
 
-    results = _run_with_session(book_due_selections, "Window booking")
+    Upace opens the window when ITS clock reads `moment`. Its clock reads
+    local time + skew, so that happens when our clock reads moment - skew.
+    The low end of the measured skew is used so the request is never early.
+    """
+    return moment - timedelta(seconds=get_fire_skew() + FIRE_LEAD_MS / 1000.0)
+
+
+def _sleep_until(target):
+    """Wait until `target` (a timezone-aware datetime) as precisely as we can.
+
+    time.sleep can oversleep by a few milliseconds, so it handles the bulk
+    of the wait and the last ~15ms is a tight loop on the monotonic clock.
+    """
+    remaining = (target - datetime.now(tz=VENUE_TIMEZONE)).total_seconds()
+    if remaining <= 0:
+        return
+
+    deadline = time.monotonic() + remaining
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return
+        if left > 0.02:
+            time.sleep(left - 0.015)
+        else:
+            time.sleep(0)
+
+
+# Windows whose job has already started, so the planner does not place the
+# same job again while it is waiting for the opening instant.
+_started_windows = set()
+_started_windows_lock = threading.Lock()
+
+
+def book_reservation_window(moment):
+    """Prepare just before a window opens, then fire at the exact instant."""
+    stamp = moment.strftime("%Y%m%dT%H%M%S")
+    with _started_windows_lock:
+        if stamp in _started_windows:
+            return
+        _started_windows.add(stamp)
+
+    def work(db):
+        attempts, claimed_ids = prepare_due_attempts(db, as_of=moment)
+        if not attempts:
+            return []
+
+        fire_at = window_fire_time(moment)
+        logger.info(
+            "Window %s: %d reservation(s) prepared, sending at %s (clock correction %+.3fs)",
+            moment.strftime("%H:%M:%S"),
+            len(attempts),
+            fire_at.strftime("%H:%M:%S.%f")[:-3],
+            -get_fire_skew(),
+        )
+
+        _sleep_until(fire_at)
+
+        sent = datetime.now(tz=VENUE_TIMEZONE)
+        logger.info(
+            "Window %s: sending %.3fs after the corrected opening time",
+            moment.strftime("%H:%M:%S"),
+            (sent - fire_at).total_seconds(),
+        )
+        return fire_attempts(db, attempts, claimed_ids, retry_seconds=EARLY_RETRY_SECONDS)
+
+    results = _run_with_session(work, "Window booking")
     if results:
-        logger.info("Window %s: %d reservation(s) attempted", moment, len(results))
+        logger.info("Window %s: %d reservation(s) attempted", moment.strftime("%H:%M:%S"), len(results))
 
 
 def scan_and_book_due_classes():
@@ -118,27 +207,49 @@ def plan_reservation_windows():
         for moment in find_upcoming_windows(db, PLANNER_LOOKAHEAD_MINUTES):
             stamp = moment.strftime("%Y%m%dT%H%M%S")
 
-            # replace_existing makes this idempotent — the planner re-runs
-            # every 30 seconds and simply re-asserts the same jobs.
+            # Already running (waiting for the opening instant): leave it be.
+            with _started_windows_lock:
+                if stamp in _started_windows:
+                    continue
+
+            fire_at = window_fire_time(moment)
+
+            # replace_existing makes this idempotent: the planner re-runs
+            # every 30 seconds and simply re-asserts the same jobs. A
+            # run_date that has just passed still runs right away, thanks to
+            # the misfire grace time.
             _scheduler.add_job(
                 book_reservation_window,
                 "date",
-                run_date=moment,
+                run_date=fire_at - timedelta(seconds=PREPARE_SECONDS),
                 args=[moment],
                 id=f"book-window-{stamp}",
                 replace_existing=True,
                 misfire_grace_time=MISFIRE_GRACE_SECONDS,
             )
 
-            warm_at = moment - timedelta(seconds=PREWARM_SECONDS)
-            if warm_at > now:
+            login_at = fire_at - timedelta(seconds=PREWARM_SECONDS)
+            if login_at > now:
                 _scheduler.add_job(
                     prewarm_for_window,
                     "date",
-                    run_date=warm_at,
+                    run_date=login_at,
                     id=f"warm-window-{stamp}",
                     replace_existing=True,
                     misfire_grace_time=PREWARM_SECONDS,
+                )
+
+            rewarm_at = fire_at - timedelta(seconds=REWARM_SECONDS)
+            if rewarm_at > now:
+                _scheduler.add_job(
+                    rewarm_connections_for_window,
+                    "date",
+                    run_date=rewarm_at,
+                    args=[moment],
+                    id=f"rewarm-window-{stamp}",
+                    replace_existing=True,
+                    # APScheduler wants a whole number of seconds here.
+                    misfire_grace_time=max(1, int(REWARM_SECONDS)),
                 )
         return None
 
@@ -154,6 +265,22 @@ def prewarm_for_window():
         lambda db: prewarm_accounts(db, force=True),
         "Window pre-warm",
     )
+
+
+def rewarm_connections_for_window(moment):
+    """Open one fresh connection per class a few seconds before a window."""
+    def work(db):
+        needed = count_due_selections(db, moment)
+        if needed < 1:
+            return 0
+        opened = warm_connection_pool(needed)
+        logger.info(
+            "Window %s: %d of %d connection(s) warmed",
+            moment.strftime("%H:%M:%S"), opened, needed,
+        )
+        return opened
+
+    _run_with_session(work, "Connection re-warm")
 
 
 def keepalive_logins():
@@ -226,9 +353,11 @@ def start_scheduler():
     plan_reservation_windows()
 
     logger.info(
-        "Scheduler started — exact jobs at each window, pre-warm %ds ahead, "
+        "Scheduler started: login %ds ahead, re-warm %.0fs ahead, prepare %.0fs ahead, "
         "%ds backstop poll, planner every %ds",
         PREWARM_SECONDS,
+        REWARM_SECONDS,
+        PREPARE_SECONDS,
         SCAN_INTERVAL_SECONDS,
         PLANNER_INTERVAL_SECONDS,
     )
