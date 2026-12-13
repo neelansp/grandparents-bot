@@ -131,6 +131,7 @@ export default function PlannerPage() {
     addSelectedClass,
     removeSelectedClass,
     removeSelectedClasses,
+    clearFinishedClasses,
   } = useClasses();
 
   const [selectedDay, setSelectedDay] = useState("Monday");
@@ -312,6 +313,25 @@ export default function PlannerPage() {
     }
   }
 
+  async function handleClearFinished() {
+    if (!selectedAccountId) {
+      return;
+    }
+
+    const confirmed = window.confirm(
+      "Clear booked classes and classes that already happened from this list? Upcoming classes waiting to be booked will stay."
+    );
+    if (!confirmed) {
+      return;
+    }
+
+    try {
+      await clearFinishedClasses(selectedAccountId);
+    } catch {
+      // Class context already surfaces the error state.
+    }
+  }
+
   if (!initialized || accountLoading || authenticatedAccounts.length === 0) {
     if (initialized && !accountLoading && authenticatedAccounts.length === 0) {
       return (
@@ -485,6 +505,7 @@ export default function PlannerPage() {
             loading={loading}
             onDeselectClass={handleDeselectClass}
             onDeselectAll={handleDeselectAll}
+            onClearFinished={handleClearFinished}
           />
         </div>
       </div>

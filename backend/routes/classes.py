@@ -101,6 +101,42 @@ def deselect_class(selection_id: str, db: Session = Depends(get_db)):
     return {"message": "Class deselected"}
 
 
+@router.delete("/finished/{account_id}")
+def clear_finished_selections(account_id: str, db: Session = Depends(get_db)):
+    """Clear finished classes out of this account's selected list.
+
+    A selection counts as finished when it is already booked, or when its
+    class date is before today. Upcoming selections that are still waiting
+    to be booked (scheduled, manual, or failed) are kept, because deleting
+    them would stop the bot from booking them. Rows that are mid-booking
+    right now are never touched.
+    """
+    today = datetime.now(tz=VENUE_TIMEZONE).date().isoformat()
+
+    selections = db.query(SelectedClass).filter(
+        SelectedClass.account_id == account_id,
+    ).all()
+
+    removed = 0
+    for selection in selections:
+        if selection.status == "booking":
+            continue
+
+        is_booked = selection.status == "booked"
+
+        # day is stored as "YYYY-MM-DD", so string comparison is date order.
+        is_past = False
+        if selection.day:
+            is_past = selection.day < today
+
+        if is_booked or is_past:
+            db.delete(selection)
+            removed += 1
+
+    db.commit()
+    return {"account_id": account_id, "removed": removed}
+
+
 @router.post("/book/{account_id}")
 def book_classes(
     account_id: str,

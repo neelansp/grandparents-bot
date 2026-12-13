@@ -5,7 +5,30 @@ type SelectedClassesPreviewProps = {
   loading?: boolean;
   onDeselectClass: (selectionId: string) => Promise<void> | void;
   onDeselectAll: () => Promise<void> | void;
+  onClearFinished: () => Promise<void> | void;
 };
+
+
+// Today's date as "YYYY-MM-DD" in the browser's local time.
+function todayString(): string {
+  const now = new Date();
+  const year = now.getFullYear();
+  const month = String(now.getMonth() + 1).padStart(2, "0");
+  const day = String(now.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+
+// Mirrors the backend rule: booked, or the class date has already passed.
+function isFinished(workoutClass: SelectedClassType, today: string): boolean {
+  if (workoutClass.status === "booked") {
+    return true;
+  }
+  if (workoutClass.day && workoutClass.day < today) {
+    return true;
+  }
+  return false;
+}
 
 function statusBadgeClasses(status: SelectionStatus): string {
   switch (status) {
@@ -41,20 +64,36 @@ export default function SelectedClassesPreview({
   loading = false,
   onDeselectClass,
   onDeselectAll,
+  onClearFinished,
 }: SelectedClassesPreviewProps) {
+  const today = todayString();
+  const finishedCount = classes.filter((item) => isFinished(item, today)).length;
+
   return (
     <div className="rounded-2xl border border-gray-200 bg-white p-4 sm:p-6 shadow-sm">
       <div className="mb-4 flex flex-wrap items-center justify-between gap-2 sm:gap-3">
         <h2 className="text-lg sm:text-xl text-black font-semibold">Selected Classes</h2>
 
-        <button
-          type="button"
-          onClick={onDeselectAll}
-          disabled={loading || classes.length === 0}
-          className="rounded-lg border border-gray-300 px-3 py-2 text-xs sm:text-sm text-black disabled:opacity-50"
-        >
-          Deselect All
-        </button>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={onClearFinished}
+            disabled={loading || finishedCount === 0}
+            title="Remove booked classes and classes that already happened. Upcoming classes stay."
+            className="rounded-lg border border-gray-300 px-3 py-2 text-xs sm:text-sm text-black disabled:opacity-50"
+          >
+            Clear Finished{finishedCount > 0 ? ` (${finishedCount})` : ""}
+          </button>
+
+          <button
+            type="button"
+            onClick={onDeselectAll}
+            disabled={loading || classes.length === 0}
+            className="rounded-lg border border-gray-300 px-3 py-2 text-xs sm:text-sm text-black disabled:opacity-50"
+          >
+            Deselect All
+          </button>
+        </div>
       </div>
 
       {classes.length === 0 ? (

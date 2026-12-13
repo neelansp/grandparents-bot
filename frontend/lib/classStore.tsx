@@ -20,6 +20,7 @@ import {
 
 import {
   bookClasses,
+  clearFinishedSelections,
   deselectClass,
   getAvailableClasses,
   getBookedClasses,
@@ -100,6 +101,7 @@ type ClassContextType = {
   ) => Promise<void>;
   removeSelectedClass: (selectionId: string, accountId: string) => Promise<void>;
   removeSelectedClasses: (selectionIds: string[], accountId: string) => Promise<void>;
+  clearFinishedClasses: (accountId: string) => Promise<number>;
   reserveSelections: (accountId: string, selectionIds: string[]) => Promise<BookingResult[]>;
   clearSelections: () => void;
   clearError: () => void;
@@ -281,6 +283,29 @@ export function ClassProvider({ children }: { children: ReactNode }) {
   }, []);
 
 
+  // Delete booked and past selections on the backend, then reload this
+  // account's list so the UI matches what is left. Returns how many rows
+  // were removed.
+  const clearFinishedClasses = useCallback(async (accountId: string): Promise<number> => {
+    setLoading(true);
+    setError(null);
+    try {
+      const result = await clearFinishedSelections(accountId);
+      const refreshedSelections = await getSelectedClasses(accountId);
+      setSelectedClasses((prev) =>
+        replaceSelectionsForAccount(prev, accountId, refreshedSelections)
+      );
+      return result.removed;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Failed to clear finished classes";
+      setError(message);
+      throw err;
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+
   const fetchBookedClassesForAccounts = useCallback(async (accountIds: string[]) => {
     setLoading(true);
     setError(null);
@@ -368,6 +393,7 @@ export function ClassProvider({ children }: { children: ReactNode }) {
     addSelectedClass,
     removeSelectedClass,
     removeSelectedClasses,
+    clearFinishedClasses,
     reserveSelections,
     clearSelections: () => setSelectedClasses([]),
     clearError: () => setError(null),

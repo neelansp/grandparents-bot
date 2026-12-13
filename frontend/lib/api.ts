@@ -77,6 +77,14 @@ export async function deselectClass(selectionId: string) {
 }
 
 
+export async function clearFinishedSelections(accountId: string) {
+  const response = await fetch(`${API_BASE_URL}/classes/finished/${accountId}`, {
+    method: "DELETE",
+  });
+  return handleResponse(response) as Promise<{ account_id: string; removed: number }>;
+}
+
+
 export async function getBookedClasses(accountId: string) {
   const response = await fetch(`${API_BASE_URL}/classes/booked/${accountId}`);
   return handleResponse(response);
