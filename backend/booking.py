@@ -171,36 +171,46 @@ def format_booking_log_line(outcome, account_name, cls, message, now):
     ])
 
 
+def profile_full_name(profile):
+    """'First Last' from an /auth/retrieve response, or '' if missing."""
+    data = profile.get("data")
+    if not isinstance(data, dict):
+        return ""
+    first = (data.get("first_name") or "").strip()
+    last = (data.get("last_name") or "").strip()
+    return f"{first} {last}".strip()
+
+
 def login_to_upace(db, account):
     """Log into Upace with this account's saved password.
 
-    On success, updates the account's api_key and user_login_key in the DB
-    so future calls don't need to log in again. Returns True/False.
+    On success, saves the login token in account.api_key so future calls
+    don't need to log in again. Returns True/False.
+
+    (account.user_login_key and account.barcode belonged to the old API and
+    are no longer used.)
     """
     if not account.upace_password:
         return False
 
     upace = UpaceClient()
     try:
-        # Step 1: look up the user by email.
-        check = upace.check_user(account.email)
-        if is_error_response(check) and "function" not in check:
-            return False
-
-        user_login_key = check.get("user_login_key")
-        if not user_login_key:
-            return False
-
-        # Step 2: submit the password.
-        login = upace.login_user(user_login_key, account.upace_password)
+        login = upace.login(account.email, account.upace_password)
         if is_error_response(login):
+            logger.warning(
+                "Upace login failed for %s: %s", account.email, login.get("message"),
+            )
             return False
 
-        # Save the keys Upace gave us so we can reuse them.
-        account.name = login.get("user_name") or account.name
-        account.api_key = login.get("api_key")
-        account.user_login_key = user_login_key
-        account.barcode = login.get("barcode")
+        account.api_key = upace.api_key
+
+        # Only fill in the display name if we don't have one yet, so names
+        # the family already sees in the UI don't change under them.
+        if not account.name:
+            profile = upace.get_profile()
+            if not is_error_response(profile):
+                account.name = profile_full_name(profile) or account.email
+
         db.commit()
         return True
     finally:
@@ -208,10 +218,9 @@ def login_to_upace(db, account):
 
 
 def make_upace_client_for_account(account):
-    """Create an UpaceClient already set up with this account's keys."""
+    """Create an UpaceClient already set up with this account's token."""
     client = UpaceClient()
     client.api_key = account.api_key
-    client.user_login_key = account.user_login_key
     return client
 
 
@@ -280,34 +289,87 @@ def fetch_booked_classes(db, account_id):
             if is_error_response(response):
                 return []
 
-        reservations = response.get("class_reservations") or []
         result = []
-        for item in reservations:
-            # Skip reservations the user already cancelled.
-            cancelled_info = item.get("is_cancelled") or {}
-            if cancelled_info.get("cancelled"):
+        for item in response.get("reservations") or []:
+            # Skip reservations that were cancelled or deleted.
+            if item.get("cancelled_on") or item.get("deleted") in (1, "1", True):
+                continue
+            # Only classes; the same endpoint can also return equipment
+            # or personal-training bookings.
+            if item.get("type") not in (None, "class"):
                 continue
 
-            first = (item.get("instructor_first_name") or "").strip()
-            last = (item.get("instructor_last_name") or "").strip()
-            instructor = f"{first} {last}".strip() or "TBD"
+            day, time = _split_datetime(item.get("start_time"))
+            _, end_time = _split_datetime(item.get("end_time"))
 
             result.append({
                 "id": item.get("id"),
                 "class_id": item.get("class_id"),
-                "slot_id": item.get("slot_id"),
-                "name": (item.get("name") or "").strip(),
-                "day": item.get("r_date"),
-                "time": item.get("reservation_start_time"),
-                "end_time": item.get("reservation_end_time"),
-                "instructor": instructor,
+                "slot_id": "",
+                "name": (item.get("class_name") or "").strip(),
+                "day": day,
+                "time": time,
+                "end_time": end_time,
+                "instructor": _instructor_name(item),
                 "room_name": item.get("room_name"),
-                "wait_position": item.get("wait_position") or "",
-                "waitlist_id": item.get("waitlist_id") or "",
+                "wait_position": "",
+                "waitlist_id": "",
+            })
+
+        # Waitlist spots come from a separate endpoint now. A failure here
+        # only hides waitlist rows, so it doesn't fail the whole list.
+        waitlists = upace.get_my_waitlists()
+        if is_error_response(waitlists):
+            logger.warning("Could not load waitlists: %s", waitlists.get("message"))
+            waitlists = {"waitlists": []}
+
+        for item in waitlists.get("waitlists") or []:
+            day, time = _split_datetime(item.get("start_time"))
+            _, end_time = _split_datetime(item.get("end_time"))
+            if not day:
+                day = item.get("date") or ""
+
+            position = (
+                item.get("position")
+                or item.get("wait_position")
+                or item.get("waitlist_position")
+                or ""
+            )
+            name = item.get("class_name") or item.get("name") or ""
+
+            result.append({
+                # id stays empty so the UI renders this as a waitlist row.
+                "id": "",
+                "class_id": item.get("class_id"),
+                "slot_id": "",
+                "name": name.strip(),
+                "day": day,
+                "time": time,
+                "end_time": end_time,
+                "instructor": _instructor_name(item),
+                "room_name": item.get("room_name"),
+                "wait_position": str(position),
+                "waitlist_id": str(item.get("id") or ""),
             })
         return result
     finally:
         upace.close()
+
+
+def _split_datetime(value):
+    """'2026-12-13 11:15:00' -> ('2026-12-13', '11:15:00'). Missing -> ('', '')."""
+    text = (value or "").strip()
+    if " " not in text:
+        return "", text
+    day, time = text.split(" ", 1)
+    return day, time
+
+
+def _instructor_name(item):
+    """'First Last' for the class instructor, or 'TBD'."""
+    first = (item.get("instructor_first_name") or "").strip()
+    last = (item.get("instructor_last_name") or "").strip()
+    return f"{first} {last}".strip() or "TBD"
 
 
 # --- Staying logged in ----------------------------------------------------
@@ -412,7 +474,6 @@ class _Attempt:
     account_id: str
     account_name: str
     api_key: str
-    user_login_key: str
     class_id: str
     class_name: str
     day: str
@@ -426,7 +487,6 @@ def _snapshot(account, cls):
         account_id=account.id,
         account_name=account.name or account.email or account.id,
         api_key=account.api_key or "",
-        user_login_key=account.user_login_key or "",
         class_id=cls.class_id,
         class_name=cls.class_name,
         day=cls.day,
@@ -436,15 +496,12 @@ def _snapshot(account, cls):
 
 
 def _reserve_worker(attempt):
-    """Issue one ReserveClass call. Pure HTTP — touches no database."""
+    """Issue one reservation call. Pure HTTP, touches no database."""
     upace = UpaceClient()
     upace.api_key = attempt.api_key
-    upace.user_login_key = attempt.user_login_key
     try:
         response = upace.reserve_class(
-            user_id=attempt.user_login_key,
             class_id=attempt.class_id,
-            slot_id=attempt.slot_id,
             date=attempt.day,
         )
     finally:
@@ -490,6 +547,8 @@ _AUTH_HINTS = (
     "api key",
     "invalid key",
     "unauthorized",
+    "unauthenticated",
+    "token",
     "session",
     "login",
 )
@@ -527,7 +586,6 @@ def _retry_auth_failures(db, raw_results):
             retries.append(replace(
                 attempt,
                 api_key=account.api_key or "",
-                user_login_key=account.user_login_key or "",
             ))
         else:
             keep.append((attempt, response, finished))

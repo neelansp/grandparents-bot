@@ -77,6 +77,6 @@ CORS_ORIGINS=http://localhost:3000,https://planner.example.com
 
 ## Notes
 
-- The NAS must have outbound access to `https://www.upaceapp.com/Api`
+- The NAS must have outbound access to `https://upace.app/api`
 - `NEXT_PUBLIC_API_URL` is baked into the frontend build, so changing it in Docker requires rebuilding the frontend image
 - Keep the database file and `.app_secret_key` together; the encrypted Upace secrets depend on that key

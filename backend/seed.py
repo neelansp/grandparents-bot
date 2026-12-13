@@ -15,6 +15,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from database import Account, SessionLocal
+from booking import profile_full_name
 from upace import UpaceClient
 
 
@@ -42,40 +43,32 @@ def seed_accounts():
 
     try:
         for email in emails:
-            # Step 1: ask Upace for this user's login key.
-            check = upace.check_user(email)
-            if check.get("error") not in (None, 0) and "function" not in check:
-                print(f"Skipping {email}: could not start Upace login")
-                continue
-
-            user_login_key = check.get("user_login_key")
-            if not user_login_key:
-                print(f"Skipping {email}: missing user_login_key")
-                continue
-
-            # Step 2: log in with the password.
-            login = upace.login_user(user_login_key, password)
+            # Log in with the password to check it works and get a token.
+            upace.api_key = None
+            login = upace.login(email, password)
             if login.get("error") not in (None, 0):
                 print(f"Skipping {email}: {login.get('message')}")
                 continue
 
+            # The display name comes from the profile, not the login reply.
+            profile = upace.get_profile()
+            full_name = ""
+            if profile.get("error") in (None, 0):
+                full_name = profile_full_name(profile)
+
             # If this account already exists in the DB, update it.
             existing = db.query(Account).filter(Account.email == email).first()
             if existing:
-                existing.name = login.get("user_name") or existing.name
+                existing.name = existing.name or full_name or email
                 existing.upace_password = password
-                existing.api_key = login.get("api_key")
-                existing.user_login_key = user_login_key
-                existing.barcode = login.get("barcode")
+                existing.api_key = upace.api_key
             else:
                 db.add(Account(
                     id=str(uuid.uuid4()),
-                    name=login.get("user_name") or email,
+                    name=full_name or email,
                     email=email,
                     upace_password=password,
-                    api_key=login.get("api_key"),
-                    user_login_key=user_login_key,
-                    barcode=login.get("barcode"),
+                    api_key=upace.api_key,
                 ))
 
             db.commit()
