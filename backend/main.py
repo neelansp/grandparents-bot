@@ -9,7 +9,10 @@
 
 import logging
 import os
+from datetime import datetime
+from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 from fastapi import FastAPI
@@ -26,10 +29,62 @@ load_dotenv(BACKEND_DIR / ".env", override=False)
 LOG_FILE = BACKEND_DIR / "data" / "api_calls.log"
 LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
 
+# The log rolls over on the same cadence as the database housekeeping in
+# maintenance.py, so the file never grows without bound. Keeping one old
+# file means you can still look back at the previous window if you need to.
+LOG_RETENTION_DAYS = int(os.getenv("RETENTION_DAYS", "14"))
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
+
+# Written to the top of a fresh log file so the columns are self-explanatory
+# when someone opens it months from now.
+LOG_LEGEND = (
+    "# Grandparents Bot — booking outcomes. One line per attempt.\n"
+    "# Columns: when (venue local time) | outcome | account | class |\n"
+    "#          class date/time | timing | what Upace said\n"
+    "#   outcome  BOOKED   = a real seat\n"
+    "#            WAITLIST = the class was full; Upace put them in line\n"
+    "#            FAILED   = the attempt was rejected\n"
+    "#   timing   opens HH:MM:SS = the moment the T-5 reservation window opened\n"
+    "#            lag +N.NNNs    = how long AFTER that window we got a response.\n"
+    "#                             Small lag is good; a big lag means someone\n"
+    "#                             else very likely took the seat first.\n"
+    "#            lag n/a        = manual 'Reserve Now', no scheduled window\n"
+    "\n"
+)
+
+
+def _write_legend_if_new(path):
+    """Put the column legend at the top of an empty/missing log file."""
+    try:
+        if not path.exists() or path.stat().st_size == 0:
+            path.write_text(LOG_LEGEND, encoding="utf-8")
+    except OSError:
+        pass
+
+
+# The class times inside each log line are venue-local ("opens 10:15:00"),
+# so the line's own timestamp has to be venue-local too — otherwise the two
+# halves of the same line disagree by however far the host clock is from the
+# gym's timezone (4-5 hours on a UTC Docker host, which made the old log
+# genuinely misleading). The zone abbreviation is printed so there is no
+# ambiguity when reading the file later.
+#
+# Defined here rather than imported from booking.py: this runs before the
+# app modules are imported, and booking.py already imports from upace.py.
+VENUE_TIMEZONE = ZoneInfo(os.getenv("VENUE_TIMEZONE", "America/New_York"))
+
+
+class VenueTimeFormatter(logging.Formatter):
+    """Formatter that renders asctime in the venue's timezone."""
+
+    def formatTime(self, record, datefmt=None):
+        moment = datetime.fromtimestamp(record.created, tz=VENUE_TIMEZONE)
+        return moment.strftime(datefmt or "%Y-%m-%d %H:%M:%S")
+
 
 # Dedicated logger named "bookings". Anywhere in the code that wants to
 # record a booking outcome calls logging.getLogger("bookings").info(...).
@@ -43,12 +98,38 @@ logging.basicConfig(
 booking_log = logging.getLogger("bookings")
 booking_log.setLevel(logging.INFO)
 if not booking_log.handlers:
-    _booking_handler = logging.FileHandler(LOG_FILE)
-    _booking_handler.setFormatter(logging.Formatter(
-        "%(asctime)s.%(msecs)03d %(message)s",
+    _write_legend_if_new(LOG_FILE)
+    _booking_handler = TimedRotatingFileHandler(
+        LOG_FILE,
+        when="D",
+        interval=LOG_RETENTION_DAYS,
+        backupCount=1,
+        encoding="utf-8",
+    )
+    _booking_handler.setFormatter(VenueTimeFormatter(
+        "%(asctime)s.%(msecs)03d %(zone)s | %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     ))
+
+    # Stamp every "bookings" record with the venue timezone abbreviation.
+    class _ZoneFilter(logging.Filter):
+        def filter(self, record):
+            record.zone = datetime.fromtimestamp(
+                record.created, tz=VENUE_TIMEZONE,
+            ).strftime("%Z")
+            return True
+
+    _booking_handler.addFilter(_ZoneFilter())
     booking_log.addHandler(_booking_handler)
+
+    # After a rollover the new file is empty, so re-stamp the legend.
+    _rotator_parent = _booking_handler.doRollover
+
+    def _rollover_with_legend():
+        _rotator_parent()
+        _write_legend_if_new(LOG_FILE)
+
+    _booking_handler.doRollover = _rollover_with_legend
 
 logger = logging.getLogger(__name__)
 logger.info("Booking outcomes logged to: %s", LOG_FILE)
